@@ -149,6 +149,8 @@ try {
     import React from 'react';
     import {createRoot} from 'react-dom/client';
     import {AnswerView,createApi} from './src/view-ui.jsx';
+    import {installSelectionCopy} from './src/answer-copy.js';
+    installSelectionCopy(document);
     const base=createApi();
     const html='<div id="embedded-block" style="height:1100px"><h2>内嵌图表内容</h2><button id="embedded-ask">继续分析</button><button id="embedded-save">保存参数</button></div><script>document.getElementById("embedded-ask").onclick=()=>window.answer.ask("查看下一种情形");document.getElementById("embedded-save").onclick=()=>window.answer.setState({rewardXP:100,selectedPhase:0}).catch(()=>{});</script>';
     const api={...base,
@@ -165,6 +167,34 @@ try {
   await frame.locator('#embedded-block').waitFor();
   await until(async()=> (await page.locator('iframe').evaluate(element=>element.getBoundingClientRect().height))>=1100,'embedded auto height');
   await until(async()=> (await page.locator('.wa-options .wa-status').textContent())?.includes('页面已就绪'),'embedded readiness');
+  for (const reverse of [false, true]) {
+    const copy = await page.evaluate(backwards => {
+      const selection = window.getSelection();
+      const card = document.querySelector('.wa-view');
+      const start = document.createTextNode('prefix START');
+      const end = document.createTextNode('END suffix');
+      card.before(start);
+      card.after(end);
+      if (backwards) selection.setBaseAndExtent(end, 3, start, 7);
+      else selection.setBaseAndExtent(start, 7, end, 3);
+      const clipboard = new DataTransfer();
+      document.dispatchEvent(new ClipboardEvent('copy', {cancelable:true, clipboardData:clipboard}));
+      const result = {
+        text:clipboard.getData('text/plain').trim(),
+        restored:selection.anchorNode === (backwards ? end : start)
+          && selection.focusNode === (backwards ? start : end)
+          && selection.anchorOffset === (backwards ? 3 : 7)
+          && selection.focusOffset === (backwards ? 7 : 3)
+      };
+      selection.removeAllRanges();
+      start.remove();
+      end.remove();
+      return result;
+    }, reverse);
+    assert.match(copy.text, /^START\s+内嵌图表内容[\s\S]*继续分析[\s\S]*保存参数\s+END$/);
+    assert.equal(copy.restored, true);
+  }
+  console.log('PASS: copying across an embedded card includes its body and preserves forward and backward selection endpoints');
   assert.equal(await page.locator('.wa-head').count(),0);
   assert.equal(await page.locator('.wa-view').evaluate(element=>getComputedStyle(element).borderTopWidth),'0px');
   assert.equal(await page.getByLabel('页面版本').isVisible(),false);

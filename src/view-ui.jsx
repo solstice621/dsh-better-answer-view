@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { mountCopyCard } from './answer-copy.js';
 import { createSurfaceFrame } from './surface-runtime.js';
 
 export function createApi(base = '/api/web-answer') {
@@ -28,7 +29,7 @@ const css = `
 .wa-view.wa-embedded{border:0;border-radius:0;background:transparent;margin:12px 0;overflow:visible}.wa-embedded .wa-frame{overflow:visible;border-radius:8px}.wa-embedded .wa-frame iframe{min-height:0}.wa-options{font-size:12px;color:var(--wa-muted);margin-top:6px}.wa-options>summary{cursor:pointer;width:fit-content;padding:4px 0}.wa-options>summary:focus-visible,.wa-details>summary:focus-visible{outline:2px solid var(--wa-accent);outline-offset:2px}.wa-options-body{padding:10px 0}.wa-options .wa-controls{margin-top:8px}.wa-embedded .wa-details{border:0;padding:10px 0 0}.wa-embedded .wa-status{border:0;padding:6px 0}.wa-embedded .wa-notice,.wa-embedded .wa-confirm{border:0;border-radius:8px;margin:8px 0}.wa-embedded .wa-fallback{padding:12px 0}
 `;
 
-export function AnswerView({sessionId, receipt, api, sendMessage, initialRevision, readOnly = false, embedded = false}) {
+export function AnswerView({sessionId, receipt, api, sendMessage, initialRevision, readOnly = false, embedded = false, scope, copyPreview = false}) {
   const [view, setView] = useState(null);
   const [versions, setVersions] = useState([]);
   const [revision, setRevision] = useState(initialRevision ?? null);
@@ -40,6 +41,13 @@ export function AnswerView({sessionId, receipt, api, sendMessage, initialRevisio
   const [pending, setPending] = useState(null);
   const [sending, setSending] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const section = useRef(null);
+  const copyCard = useRef(null);
+  useEffect(() => {
+    const card = mountCopyCard(section.current, scope, receipt, copyPreview);
+    copyCard.current = card;
+    return () => { copyCard.current = null; card.dispose(); };
+  }, [scope, receipt.id, copyPreview]);
   const mount = useRef(null);
   const current = useRef(null);
   const alive = useRef(true);
@@ -68,7 +76,7 @@ export function AnswerView({sessionId, receipt, api, sendMessage, initialRevisio
     setError(''); setRuntimeError(''); reportStatus('正在读取页面…', 'loading'); setPending(null);
     Promise.all([api.get(sessionId, receipt.id, revision, abort.signal), api.list(sessionId, receipt.id, abort.signal)])
       .then(([next, list]) => { if (abort.signal.aborted) return; current.current = next; setView(next); setVersions(list); reportStatus('正在加载交互内容…', 'loading'); })
-      .catch(err => { if (!abort.signal.aborted) { setError(err.message); reportStatus(''); } });
+      .catch(err => { if (!abort.signal.aborted) { copyCard.current?.update('（卡片读取失败）' + (receipt.summary || receipt.title)); setError(err.message); reportStatus(''); } });
     return () => abort.abort();
   }, [api, sessionId, receipt.id, receipt.revision, revision, reload]);
 
@@ -76,11 +84,13 @@ export function AnswerView({sessionId, receipt, api, sendMessage, initialRevisio
     if (!view || !mount.current) return;
     const ownGeneration = ++generation.current;
     const media = matchMedia('(prefers-color-scheme: dark)');
+    copyCard.current?.update(null);
     const frame = createSurfaceFrame({
       view, state: view.state, theme: media.matches ? 'dark' : 'light', embedded,
+      onCopyText(text) { copyCard.current?.update(text || view.summary || view.title); },
       onReady() { if (alive.current && ownGeneration === generation.current) reportStatus(readOnly ? '来自另一会话 · 仅供查看' : view.revision < view.latestRevision ? '历史版本 · 参数变更不会保存' : '页面已就绪 · 参数修改自动保存', view.revision < view.latestRevision ? 'notice' : null); },
       onHeight(height) { measuredHeight.current = height; frame.element.style.height = `${frameHeight(height, expandedRef.current)}px`; },
-      onError(err) { if (alive.current && ownGeneration === generation.current) { setRuntimeError(err.message); reportStatus('页面运行异常；文字说明仍可阅读', 'error'); } },
+      onError(err) { if (alive.current && ownGeneration === generation.current) { copyCard.current?.fallback('（卡片运行异常）' + (view.summary || view.title)); setRuntimeError(err.message); reportStatus('页面运行异常；文字说明仍可阅读', 'error'); } },
       onState(state) {
         const action = saveQueue.current.catch(() => {}).then(async () => {
           if (!alive.current || ownGeneration !== generation.current) throw new Error('页面已经切换，请在当前页面操作。');
@@ -131,7 +141,7 @@ export function AnswerView({sessionId, receipt, api, sendMessage, initialRevisio
       </div>;
   const summary = view && <details className="wa-details" open={Boolean(runtimeError || error)}><summary>文字说明</summary><p>{view.summary}</p></details>;
   const statusLine = status && <div className="wa-status" role={statusEmphasis === 'error' ? 'alert' : 'status'} aria-live="polite">{status}</div>;
-  return <section className={`wa-view${embedded ? ' wa-embedded' : ''}`} aria-label={receipt.title || '网页回答'}>
+  return <section ref={section} className={`wa-view${embedded ? ' wa-embedded' : ''}`} aria-label={receipt.title || '网页回答'}>
     <style>{css}</style>
     {!embedded && <header className="wa-head">
       <div><div className="wa-heading">{view?.title || receipt.title || '网页回答'}</div><span className="wa-meta">网页回答{view ? ` · 版本 ${view.revision}` : ''}</span></div>

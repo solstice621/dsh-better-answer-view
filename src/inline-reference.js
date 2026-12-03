@@ -35,10 +35,9 @@ export function parseInlineReferences(text, {streaming = false} = {}) {
     }
     // While a token stream is writing a reference, show a neutral placeholder.
     // A completed but malformed reference remains ordinary visible text.
-    const tail = lines.slice(i).join('');
-    if (streaming && /^ {0,3}:::web-answer(?:[ \t]+[0-9a-f-]{0,36})?[ \t]*(?:\r?\n {0,3}:{0,3}[ \t]*)?$/i.test(tail)) {
+    if (streaming && /^ {0,3}:::web-answer/i.test(line) && /^ {0,3}:::web-answer(?:[ \t]+[0-9a-f-]{0,36})?[ \t]*(?:\r?\n {0,3}:{0,3}[ \t]*)?$/i.test(lines.slice(i).join(''))) {
       flush();
-      parts.push({kind: 'pending', text: tail});
+      parts.push({kind: 'pending', text: lines.slice(i).join('')});
       break;
     }
     buffer += lines[i];

@@ -64,6 +64,7 @@ function receiver() {
   let rendered = false;
   let session = null;
   let lastHeight = 0;
+  let lastCopyText;
   let errorCount = 0;
   let embedded = false;
   let viewportHeight = 800;
@@ -454,6 +455,34 @@ function receiver() {
     wrapOversizedMetrics(metrics);
     fitPositionedLabels(nodes);
   }
+  // Preserve Chromium's native paragraph/table formatting. Graphics without
+  // selectable glyphs can still expose an accessible label or text alternative.
+  function readableText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+    if (node.nodeType !== Node.ELEMENT_NODE || node.matches('script,style,template,[hidden]')) return '';
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return '';
+    if (node.matches('img,canvas,svg')) {
+      const labels = node.matches('svg') ? Array.from(node.querySelectorAll('text'), n => n.textContent.trim()).filter(Boolean) : [];
+      const title = node.getAttribute('aria-label') || node.getAttribute('alt') || node.querySelector('title')?.textContent;
+      return [title, ...labels].filter(Boolean).join(' ') || node.textContent.trim();
+    }
+    if (!node.querySelector('img,canvas,svg')) return node.innerText || '';
+    const children = node.matches('details:not([open])') ? [node.querySelector('summary')].filter(Boolean) : node.childNodes;
+    let result = '';
+    for (const child of children) {
+      let text = readableText(child);
+      if (!text) continue;
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const display = getComputedStyle(child).display;
+        if (display === 'table-cell') text += '\t';
+        else if (!display.startsWith('inline') && display !== 'contents') text = '\n' + text + '\n';
+      }
+      result += text;
+    }
+    return result;
+  }
+
   function measure() {
     measurementPending = false;
     if (!rendered) return;
@@ -465,6 +494,11 @@ function receiver() {
       if (embedded) normalizeInlineLayout();
     } finally {
       mutationObserver.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+    }
+    const copyText = readableText(root).trim();
+    if (send && copyText !== lastCopyText) {
+      lastCopyText = copyText;
+      send({ type: 'copy-text', session, text: copyText });
     }
     const bodyBox = document.body.getBoundingClientRect();
     // body is intrinsically sized; documentElement.scrollHeight is deliberately
@@ -601,7 +635,7 @@ export function receiverDocument() {
  * onState and onAsk run serially and may return promises; rejection reaches the
  * page and onError. Call dispose before removing/replacing the iframe.
  */
-export function createSurfaceFrame({ view, state = {}, theme = 'light', embedded = false, onState, onAsk, onError, onHeight, onReady } = {}) {
+export function createSurfaceFrame({ view, state = {}, theme = 'light', embedded = false, onState, onAsk, onError, onHeight, onReady, onCopyText } = {}) {
   const safeView = validateView(view);
   const initialState = copyState(state);
   if (typeof document === 'undefined' || typeof MessageChannel === 'undefined') throw new Error('Surface frames require a browser.');
@@ -684,6 +718,10 @@ export function createSurfaceFrame({ view, state = {}, theme = 'light', embedded
       return;
     }
     if (message.type === 'failed') { clearTimeout(timeout); return; }
+    if (message.type === 'copy-text') {
+      if (typeof message.text === 'string') onCopyText?.(message.text);
+      return;
+    }
     if (message.type === 'height') {
       if (!Number.isFinite(message.height) || message.height < 1 || !Number.isSafeInteger(Math.ceil(message.height))) return;
       frame.style.height = `${Math.ceil(message.height)}px`;

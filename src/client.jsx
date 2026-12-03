@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AnswerView, createApi } from './view-ui.jsx';
 import { registerWebAnswerConversation } from './conversation.js';
 import { parseInlineReferences } from './inline-reference.js';
+import { copyScope, copyVersion, findCopyCard, installSelectionCopy, subscribeCards, wholeAnswerText } from './answer-copy.js';
 import { registerNativeSlotBridge } from './native-slot-bridge.js';
 
 const api = createApi();
@@ -81,14 +82,65 @@ function inlineDecorator(ctx, promoted = false) {
         }
         // Only successful, session-bound tool receipts authorize an embed.
         if (!receipt) return <div key={`missing:${index}`} role="status" style={{fontSize: 13}}>这处图文内容暂不可用（{part.id}）。</div>;
-        return <AnswerView key={`answer:${part.id}:${index}`} embedded sessionId={receipt.sessionId}
+        return <AnswerView key={`answer:${part.id}:${index}`} embedded scope={copyScope(sessionId, node.data.turn)} sessionId={receipt.sessionId}
           readOnly={Boolean(sessionId && receipt.sessionId !== sessionId)} receipt={receipt} api={api} sendMessage={sendMessage} />;
       })}
     </div>;
   };
 }
 
-function registerInlineAssistant(ctx) {
+function decorateTurnTail(NativeTail) {
+  return function CopyableTurn(props) {
+    const {node, sessionId} = props;
+    const answer = props.useTurnData('web-answer');
+    const scope = copyScope(sessionId, node.data.turn);
+    const subscribe = useCallback(fn => subscribeCards(scope, fn), [scope]);
+    useSyncExternalStore(subscribe, copyVersion, copyVersion);
+    const waitingButton = useRef(null);
+    const [requested, setRequested] = useState(false);
+    const loading = answer?.views?.some(view => !findCopyCard(scope, view.id)?.text);
+    useEffect(() => {
+      if (loading || !waitingButton.current) return;
+      const button = waitingButton.current;
+      waitingButton.current = null;
+      if (button.isConnected) button.click();
+    }, [loading]);
+    function waitForCards(event) {
+      const button = event.target.closest?.('button');
+      if (!loading || !button || button.getAttribute('aria-label') !== props.t('copy')) return;
+      event.stopPropagation();
+      waitingButton.current = button;
+      setRequested(true);
+    }
+    const closing = node.data.closing;
+    if (!closing) return <NativeTail {...props} />;
+    const steps = (node.location?.turn?.steps || []).map(step => step.data.get('assistant-step'))
+      .filter(step => step?.finalNode && step.blocks.some(block => block.kind === 'text' && block.text.trim()))
+      .sort((a, b) => a.finalNode.seq - b.finalNode.seq);
+    if (!steps.length) steps.push(closing);
+    if (steps.length === 1 && !answer?.views?.length) return <NativeTail {...props} />;
+    const copyText = wholeAnswerText(steps, answer, view => findCopyCard(scope, view.id)?.text);
+    const data = {...node.data, closing: {...closing, blocks: [{kind: 'text', text: copyText}]}};
+    // History virtualization can mount the footer before an earlier card.
+    // Render such a card read-only with its saved state until the visible seat mounts.
+    const missing = (requested && answer?.views || []).filter(view => {
+      const card = findCopyCard(scope, view.id);
+      return !card || card.preview;
+    });
+    return <>
+      <div style={{display:'contents'}} onClickCapture={waitForCards}>
+        <NativeTail {...props} node={{...node, data}} />
+      </div>
+      {loading && waitingButton.current && <small role="status">正在准备完整回答…</small>}
+      {missing.length > 0 && <div aria-hidden="true" inert="" style={{position:'absolute',left:-100000,width:640,height:1,overflow:'hidden',pointerEvents:'none'}}>
+        {missing.map(view => <AnswerView key={view.id} scope={scope} copyPreview embedded readOnly receipt={view}
+          sessionId={view.sessionId} api={api} />)}
+      </div>}
+    </>;
+  };
+}
+
+function registerNativeRenderer(ctx, key, register) {
   return ctx.slots.inject('conversation.chat.node', () => {
     let activeBase;
     let stopBridge;
@@ -96,33 +148,35 @@ function registerInlineAssistant(ctx) {
     const reconcile = () => {
       if (stopped) return;
       const candidates = ctx.slots.entries('conversation.chat.node').filter(entry =>
-        entry.options.key === 'assistant-step' && entry.registrant !== 'dsh-better-answer-view');
+        entry.options.key === key && entry.registrant !== 'dsh-better-answer-view');
       const base = candidates.find(entry => entry.registrant === '@deepseek-ai/dsh-client-ui-chat')
         || candidates.find(entry => (entry.options.priority ?? 0) >= 0);
       if (base === activeBase) return;
       const previousBridge = stopBridge;
       stopBridge = undefined;
-      // Slot disposal can notify subscribers synchronously. Publish the new
-      // selection before releasing the old bridge to avoid reentrant teardown.
       activeBase = base;
-      setInlineReady(false);
       previousBridge?.();
       if (base) {
-        const bridges = [];
-        try {
-          bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx)));
-          bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx, true), 'web-answer-reply'));
-          stopBridge = () => { for (const dispose of bridges.reverse()) dispose(); };
-          setInlineReady(true);
-        } catch (error) {
-          for (const dispose of bridges.reverse()) dispose();
-          console.warn('[dsh-better-answer-view] Inline renderer unavailable; keeping answer blocks at the end of the turn.', error);
-        }
+        try { stopBridge = register(base); }
+        catch (error) { console.warn('[dsh-better-answer-view] Cannot decorate ' + key, error); }
       }
     };
     reconcile();
     const unsubscribe = ctx.slots.subscribe('conversation.chat.node', reconcile);
-    return () => { stopped = true; unsubscribe(); stopBridge?.(); setInlineReady(false); };
+    return () => { stopped = true; unsubscribe(); stopBridge?.(); };
+  });
+}
+
+function registerInlineAssistant(ctx) {
+  return registerNativeRenderer(ctx, 'assistant-step', base => {
+    const bridges = [];
+    const stop = () => { setInlineReady(false); for (const dispose of bridges.reverse()) dispose(); };
+    try {
+      bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx)));
+      bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx, true), 'web-answer-reply'));
+      setInlineReady(true);
+      return stop;
+    } catch (error) { stop(); throw error; }
   });
 }
 
@@ -171,6 +225,8 @@ export const inject = ['slots', 'uiConversation', 'sessions', 'conversation'];
 export function apply(ctx) {
   registerWebAnswerConversation(ctx);
   registerInlineAssistant(ctx);
+  registerNativeRenderer(ctx, 'turn-tail', base => registerNativeSlotBridge(ctx, base, decorateTurnTail, 'turn-tail'));
+  if (typeof document !== 'undefined') ctx.effect(() => installSelectionCopy(document));
   ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
     name: 'conversation.chat.node', key: 'web-answer',
     inject: sessionId => ({sendMessage: text => ctx.sessions.scope(sessionId).conversation.send(text)})
@@ -191,7 +247,7 @@ export function apply(ctx) {
     if (views.length === 0) return null;
     // Receipts retain their storage Session when inherited by another chat;
     // sendMessage remains bound to the currently displayed Session above.
-    return <div>{views.map(receipt => <AnswerView embedded key={`${receipt.sessionId}:${receipt.id}`} sessionId={receipt.sessionId || sessionId} readOnly={Boolean(sessionId && receipt.sessionId && sessionId !== receipt.sessionId)} receipt={receipt} api={api} sendMessage={sendMessage} />)}</div>;
+    return <div>{views.map(receipt => <AnswerView embedded scope={copyScope(sessionId, Number(node.id))} key={`${receipt.sessionId}:${receipt.id}`} sessionId={receipt.sessionId || sessionId} readOnly={Boolean(sessionId && receipt.sessionId && sessionId !== receipt.sessionId)} receipt={receipt} api={api} sendMessage={sendMessage} />)}</div>;
   }));
   for (const tool of ['render_answer', 'update_answer']) {
     ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({name: 'tool.call.toolview', key: tool}, ToolReceipt));

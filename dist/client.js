@@ -39,6 +39,185 @@ var import_react3 = __toESM(require("react"), 1);
 // src/view-ui.jsx
 var import_react = __toESM(require("react"), 1);
 
+// src/inline-reference.js
+var UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+var OPEN = new RegExp(`^ {0,3}:::web-answer[ \\t]+(${UUID})[ \\t]*$`, "i");
+var CLOSE = /^ {0,3}:::[ \t]*$/;
+function parseInlineReferences(text, { streaming = false } = {}) {
+  if (typeof text !== "string" || text === "") return [];
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) || [];
+  const parts = [];
+  let buffer = "";
+  let fence = null;
+  const flush = () => {
+    if (buffer !== "") parts.push({ kind: "text", text: buffer });
+    buffer = "";
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].replace(/\r?\n$/, "");
+    const code = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence !== null) {
+      buffer += lines[i];
+      if (code && code[1][0] === fence.char && code[1].length >= fence.length && code[2].trim() === "") fence = null;
+      continue;
+    }
+    if (code) {
+      fence = { char: code[1][0], length: code[1].length };
+      buffer += lines[i];
+      continue;
+    }
+    const open = OPEN.exec(line);
+    if (open && i + 1 < lines.length && CLOSE.test(lines[i + 1].replace(/\r?\n$/, ""))) {
+      flush();
+      parts.push({ kind: "answer", id: open[1].toLowerCase() });
+      i += 1;
+      continue;
+    }
+    if (streaming && /^ {0,3}:::web-answer/i.test(line) && /^ {0,3}:::web-answer(?:[ \t]+[0-9a-f-]{0,36})?[ \t]*(?:\r?\n {0,3}:{0,3}[ \t]*)?$/i.test(lines.slice(i).join(""))) {
+      flush();
+      parts.push({ kind: "pending", text: lines.slice(i).join("") });
+      break;
+    }
+    buffer += lines[i];
+  }
+  flush();
+  return parts;
+}
+function inlineAnswerIds(text) {
+  return [...new Set(parseInlineReferences(text).filter((part) => part.kind === "answer").map((part) => part.id))];
+}
+
+// src/answer-copy.js
+var copyScope = (sessionId, turn) => JSON.stringify([sessionId, turn]);
+var cards = /* @__PURE__ */ new Map();
+var listeners = /* @__PURE__ */ new Map();
+var version = 0;
+var copyVersion = () => version;
+function changed(scope) {
+  version++;
+  for (const listener of listeners.get(scope) || []) listener();
+}
+function subscribeCards(scope, listener) {
+  if (!listeners.has(scope)) listeners.set(scope, /* @__PURE__ */ new Set());
+  const group = listeners.get(scope);
+  group.add(listener);
+  return () => {
+    group.delete(listener);
+    if (!group.size) listeners.delete(scope);
+  };
+}
+function mountCopyCard(element, scope, receipt, preview = false) {
+  const card = { element, scope, id: receipt.id, text: null, preview };
+  cards.set(element, card);
+  changed(scope);
+  return {
+    update(text) {
+      if (card.text === text) return;
+      card.text = text;
+      changed(scope);
+    },
+    fallback(text) {
+      if (card.text === null) this.update(text);
+    },
+    dispose() {
+      cards.delete(element);
+      changed(scope);
+    }
+  };
+}
+function findCopyCard(scope, id) {
+  let preview;
+  for (const card of cards.values()) {
+    if (card.scope !== scope || card.id !== id) continue;
+    if (!card.preview) return card;
+    preview = card;
+  }
+  return preview;
+}
+function wholeAnswerText(steps, answer, readCard) {
+  const views = new Map((answer?.views || []).map((view) => [view.id, view]));
+  const owners = new Map(answer?.inlineOwners || []);
+  const used = /* @__PURE__ */ new Set();
+  const sections = [];
+  function include(view) {
+    used.add(view.id);
+    return readCard(view) || view.summary || view.title;
+  }
+  for (const step of steps) {
+    let text = "";
+    for (const block of step.blocks) {
+      if (block.kind !== "text") continue;
+      for (const part of parseInlineReferences(block.text)) {
+        if (part.kind === "text") {
+          text += part.text;
+          continue;
+        }
+        const view = views.get(part.id);
+        if (!view) {
+          text += `:::web-answer ${part.id}
+:::
+`;
+          continue;
+        }
+        if (owners.has(part.id) && owners.get(part.id) !== step.step || used.has(part.id)) continue;
+        text += `
+
+${include(view)}
+
+`;
+      }
+    }
+    if (text.trim()) sections.push(text.replace(/^\n+|\n+$/g, ""));
+  }
+  for (const view of views.values()) if (!used.has(view.id)) sections.push(include(view));
+  return sections.join("\n\n");
+}
+function copySelection(event) {
+  const doc = event.currentTarget;
+  const selection = doc.getSelection();
+  if (event.defaultPrevented || !event.clipboardData || !selection || selection.isCollapsed || selection.rangeCount !== 1) return;
+  if (event.target?.closest?.('input,textarea,[contenteditable="true"]')) return;
+  const range = selection.getRangeAt(0).cloneRange();
+  const selected = [...cards.values()].filter(({ element, preview }) => !preview && element.ownerDocument === doc && range.intersectsNode(element.querySelector(".wa-frame") || element));
+  if (!selected.length) return;
+  selected.sort((a, b) => a.element.compareDocumentPosition(b.element) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  const remaining = range.cloneRange();
+  const chunks = [];
+  function addRange(part) {
+    if (part.collapsed) return;
+    selection.removeAllRanges();
+    selection.addRange(part);
+    const text = selection.toString();
+    if (text.trim()) chunks.push(text);
+  }
+  try {
+    for (const card of selected) {
+      const element = card.element;
+      if (!element.contains(remaining.startContainer)) {
+        const before = remaining.cloneRange();
+        before.setEndBefore(element);
+        addRange(before);
+      }
+      chunks.push(card.text ?? "\uFF08\u5361\u7247\u6B63\u5728\u52A0\u8F7D\uFF09");
+      if (element.contains(remaining.endContainer)) {
+        remaining.collapse(false);
+        break;
+      }
+      remaining.setStartAfter(element);
+    }
+    addRange(remaining);
+    event.clipboardData.setData("text/plain", chunks.join("\n\n"));
+    event.preventDefault();
+  } finally {
+    selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+  }
+}
+function installSelectionCopy(doc) {
+  doc.addEventListener("copy", copySelection);
+  return () => doc.removeEventListener("copy", copySelection);
+}
+
 // src/presentation-style.js
 var DEFAULT_STYLE = `
 :root {
@@ -202,6 +381,7 @@ function receiver() {
   let rendered = false;
   let session = null;
   let lastHeight = 0;
+  let lastCopyText;
   let errorCount = 0;
   let embedded = false;
   let viewportHeight = 800;
@@ -584,6 +764,31 @@ function receiver() {
     wrapOversizedMetrics(metrics);
     fitPositionedLabels(nodes);
   }
+  function readableText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+    if (node.nodeType !== Node.ELEMENT_NODE || node.matches("script,style,template,[hidden]")) return "";
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return "";
+    if (node.matches("img,canvas,svg")) {
+      const labels = node.matches("svg") ? Array.from(node.querySelectorAll("text"), (n) => n.textContent.trim()).filter(Boolean) : [];
+      const title = node.getAttribute("aria-label") || node.getAttribute("alt") || node.querySelector("title")?.textContent;
+      return [title, ...labels].filter(Boolean).join(" ") || node.textContent.trim();
+    }
+    if (!node.querySelector("img,canvas,svg")) return node.innerText || "";
+    const children = node.matches("details:not([open])") ? [node.querySelector("summary")].filter(Boolean) : node.childNodes;
+    let result = "";
+    for (const child of children) {
+      let text = readableText(child);
+      if (!text) continue;
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const display = getComputedStyle(child).display;
+        if (display === "table-cell") text += "	";
+        else if (!display.startsWith("inline") && display !== "contents") text = "\n" + text + "\n";
+      }
+      result += text;
+    }
+    return result;
+  }
   function measure() {
     measurementPending = false;
     if (!rendered) return;
@@ -595,6 +800,11 @@ function receiver() {
       if (embedded) normalizeInlineLayout();
     } finally {
       mutationObserver.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+    }
+    const copyText = readableText(root).trim();
+    if (send && copyText !== lastCopyText) {
+      lastCopyText = copyText;
+      send({ type: "copy-text", session, text: copyText });
     }
     const bodyBox = document.body.getBoundingClientRect();
     let bottom = bodyBox.bottom;
@@ -714,7 +924,7 @@ var CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inl
 function receiverDocument() {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${CSP}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${DEFAULT_STYLE}</style></head><body><div id="answer-content"></div><script>(${receiver.toString()})();<\/script></body></html>`;
 }
-function createSurfaceFrame({ view, state = {}, theme = "light", embedded = false, onState, onAsk, onError, onHeight, onReady } = {}) {
+function createSurfaceFrame({ view, state = {}, theme = "light", embedded = false, onState, onAsk, onError, onHeight, onReady, onCopyText } = {}) {
   const safeView = validateView(view);
   const initialState = copyState(state);
   if (typeof document === "undefined" || typeof MessageChannel === "undefined") throw new Error("Surface frames require a browser.");
@@ -803,6 +1013,10 @@ function createSurfaceFrame({ view, state = {}, theme = "light", embedded = fals
     }
     if (message.type === "failed") {
       clearTimeout(timeout);
+      return;
+    }
+    if (message.type === "copy-text") {
+      if (typeof message.text === "string") onCopyText?.(message.text);
       return;
     }
     if (message.type === "height") {
@@ -912,7 +1126,7 @@ var css = `
 .wa-view *{box-sizing:border-box}.wa-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 18px;border-bottom:1px solid var(--wa-edge);flex-wrap:wrap}.wa-heading{font-weight:600;word-break:break-word}.wa-meta{color:var(--wa-muted);font-size:12px}.wa-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.wa-view button,.wa-view select{font:inherit;color:var(--wa-fg);background:var(--wa-bg);border:1px solid var(--wa-edge);border-radius:7px;padding:6px 10px;cursor:pointer}.wa-view button:disabled{opacity:.55;cursor:default}.wa-view button:focus-visible,.wa-view select:focus-visible{outline:2px solid var(--wa-accent);outline-offset:2px}.wa-view .wa-primary{background:var(--wa-accent);color:light-dark(#fff,#13261a);border-color:transparent}.wa-frame iframe{width:100%;display:block;border:0;min-height:150px}.wa-status{padding:9px 18px;color:var(--wa-muted);font-size:12px;border-top:1px solid var(--wa-edge)}.wa-notice{padding:13px 18px;background:var(--wa-soft);overflow-wrap:anywhere}.wa-notice p{margin:4px 0 10px}.wa-fallback{padding:22px;white-space:pre-wrap;overflow-wrap:anywhere}.wa-prompt{margin:0;white-space:pre-wrap;font:inherit;font-size:13px;overflow-wrap:anywhere}.wa-details{padding:12px 18px;border-top:1px solid var(--wa-edge);font-size:12px;color:var(--wa-muted)}.wa-details summary{cursor:pointer}.wa-details p{white-space:pre-wrap}.wa-confirm{border-top:1px solid var(--wa-edge);padding:16px 18px;background:var(--wa-soft)}.wa-confirm .wa-controls{margin-top:12px}.wa-status[role=alert]{color:light-dark(#9b3224,#f4b3a9)}@media(max-width:480px){.wa-head{padding:12px}.wa-frame iframe{min-height:220px}.wa-controls select{max-width:145px}}
 .wa-view.wa-embedded{border:0;border-radius:0;background:transparent;margin:12px 0;overflow:visible}.wa-embedded .wa-frame{overflow:visible;border-radius:8px}.wa-embedded .wa-frame iframe{min-height:0}.wa-options{font-size:12px;color:var(--wa-muted);margin-top:6px}.wa-options>summary{cursor:pointer;width:fit-content;padding:4px 0}.wa-options>summary:focus-visible,.wa-details>summary:focus-visible{outline:2px solid var(--wa-accent);outline-offset:2px}.wa-options-body{padding:10px 0}.wa-options .wa-controls{margin-top:8px}.wa-embedded .wa-details{border:0;padding:10px 0 0}.wa-embedded .wa-status{border:0;padding:6px 0}.wa-embedded .wa-notice,.wa-embedded .wa-confirm{border:0;border-radius:8px;margin:8px 0}.wa-embedded .wa-fallback{padding:12px 0}
 `;
-function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevision, readOnly = false, embedded = false }) {
+function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevision, readOnly = false, embedded = false, scope, copyPreview = false }) {
   const [view, setView] = (0, import_react.useState)(null);
   const [versions, setVersions] = (0, import_react.useState)([]);
   const [revision, setRevision] = (0, import_react.useState)(initialRevision ?? null);
@@ -924,6 +1138,16 @@ function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevisio
   const [pending, setPending] = (0, import_react.useState)(null);
   const [sending, setSending] = (0, import_react.useState)(false);
   const [expanded, setExpanded] = (0, import_react.useState)(false);
+  const section = (0, import_react.useRef)(null);
+  const copyCard = (0, import_react.useRef)(null);
+  (0, import_react.useEffect)(() => {
+    const card = mountCopyCard(section.current, scope, receipt, copyPreview);
+    copyCard.current = card;
+    return () => {
+      copyCard.current = null;
+      card.dispose();
+    };
+  }, [scope, receipt.id, copyPreview]);
   const mount = (0, import_react.useRef)(null);
   const current = (0, import_react.useRef)(null);
   const alive = (0, import_react.useRef)(true);
@@ -948,11 +1172,11 @@ function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevisio
     if (liveFrame.current) liveFrame.current.element.style.height = `${frameHeight(measuredHeight.current, expanded)}px`;
   }, [expanded, embedded]);
   (0, import_react.useEffect)(() => {
-    const changed = (event) => {
+    const changed2 = (event) => {
       if (event.detail?.id === receipt.id && event.detail.revision > (current.current?.revision ?? 0) && revision === null) setReload((n) => n + 1);
     };
-    window.addEventListener("web-answer:updated", changed);
-    return () => window.removeEventListener("web-answer:updated", changed);
+    window.addEventListener("web-answer:updated", changed2);
+    return () => window.removeEventListener("web-answer:updated", changed2);
   }, [receipt.id, revision]);
   (0, import_react.useEffect)(() => {
     const abort = new AbortController();
@@ -968,6 +1192,7 @@ function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevisio
       reportStatus("\u6B63\u5728\u52A0\u8F7D\u4EA4\u4E92\u5185\u5BB9\u2026", "loading");
     }).catch((err) => {
       if (!abort.signal.aborted) {
+        copyCard.current?.update("\uFF08\u5361\u7247\u8BFB\u53D6\u5931\u8D25\uFF09" + (receipt.summary || receipt.title));
         setError(err.message);
         reportStatus("");
       }
@@ -978,11 +1203,15 @@ function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevisio
     if (!view || !mount.current) return;
     const ownGeneration = ++generation.current;
     const media = matchMedia("(prefers-color-scheme: dark)");
+    copyCard.current?.update(null);
     const frame = createSurfaceFrame({
       view,
       state: view.state,
       theme: media.matches ? "dark" : "light",
       embedded,
+      onCopyText(text) {
+        copyCard.current?.update(text || view.summary || view.title);
+      },
       onReady() {
         if (alive.current && ownGeneration === generation.current) reportStatus(readOnly ? "\u6765\u81EA\u53E6\u4E00\u4F1A\u8BDD \xB7 \u4EC5\u4F9B\u67E5\u770B" : view.revision < view.latestRevision ? "\u5386\u53F2\u7248\u672C \xB7 \u53C2\u6570\u53D8\u66F4\u4E0D\u4F1A\u4FDD\u5B58" : "\u9875\u9762\u5DF2\u5C31\u7EEA \xB7 \u53C2\u6570\u4FEE\u6539\u81EA\u52A8\u4FDD\u5B58", view.revision < view.latestRevision ? "notice" : null);
       },
@@ -992,6 +1221,7 @@ function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevisio
       },
       onError(err) {
         if (alive.current && ownGeneration === generation.current) {
+          copyCard.current?.fallback("\uFF08\u5361\u7247\u8FD0\u884C\u5F02\u5E38\uFF09" + (view.summary || view.title));
           setRuntimeError(err.message);
           reportStatus("\u9875\u9762\u8FD0\u884C\u5F02\u5E38\uFF1B\u6587\u5B57\u8BF4\u660E\u4ECD\u53EF\u9605\u8BFB", "error");
         }
@@ -1053,59 +1283,10 @@ function AnswerView({ sessionId, receipt, api: api2, sendMessage, initialRevisio
   const controls = /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-controls" }, /* @__PURE__ */ import_react.default.createElement("select", { "aria-label": "\u9875\u9762\u7248\u672C", value: revision ?? "latest", onChange: (e) => setRevision(e.target.value === "latest" ? null : Number(e.target.value)) }, /* @__PURE__ */ import_react.default.createElement("option", { value: "latest" }, "\u6700\u65B0\u7248\u672C"), versions.map((v) => /* @__PURE__ */ import_react.default.createElement("option", { key: v.revision, value: v.revision }, "\u7248\u672C ", v.revision))), /* @__PURE__ */ import_react.default.createElement("button", { type: "button", onClick: () => setReload((x) => x + 1) }, "\u5237\u65B0"), !embedded && /* @__PURE__ */ import_react.default.createElement("button", { type: "button", "aria-pressed": expanded, onClick: () => setExpanded((v) => !v) }, expanded ? "\u6536\u8D77\u9AD8\u5EA6" : "\u5C55\u5F00\u9AD8\u5EA6"));
   const summary = view && /* @__PURE__ */ import_react.default.createElement("details", { className: "wa-details", open: Boolean(runtimeError || error) }, /* @__PURE__ */ import_react.default.createElement("summary", null, "\u6587\u5B57\u8BF4\u660E"), /* @__PURE__ */ import_react.default.createElement("p", null, view.summary));
   const statusLine = status && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-status", role: statusEmphasis === "error" ? "alert" : "status", "aria-live": "polite" }, status);
-  return /* @__PURE__ */ import_react.default.createElement("section", { className: `wa-view${embedded ? " wa-embedded" : ""}`, "aria-label": receipt.title || "\u7F51\u9875\u56DE\u7B54" }, /* @__PURE__ */ import_react.default.createElement("style", null, css), !embedded && /* @__PURE__ */ import_react.default.createElement("header", { className: "wa-head" }, /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-heading" }, view?.title || receipt.title || "\u7F51\u9875\u56DE\u7B54"), /* @__PURE__ */ import_react.default.createElement("span", { className: "wa-meta" }, "\u7F51\u9875\u56DE\u7B54", view ? ` \xB7 \u7248\u672C ${view.revision}` : "")), controls), readOnly && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-notice", role: "note" }, "\u6B64\u9875\u9762\u6765\u81EA\u53E6\u4E00\u4F1A\u8BDD\uFF0C\u4EC5\u4F9B\u67E5\u770B\uFF1B\u8BF7\u5728\u5F53\u524D\u4F1A\u8BDD\u751F\u6210\u65B0\u9875\u9762\u540E\u4FEE\u6539\u3002"), error && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-notice", role: "alert" }, /* @__PURE__ */ import_react.default.createElement("p", null, "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u9875\u9762\uFF1A", error), /* @__PURE__ */ import_react.default.createElement("button", { onClick: () => setReload((x) => x + 1) }, "\u91CD\u8BD5")), runtimeError && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-notice", role: "alert" }, /* @__PURE__ */ import_react.default.createElement("p", null, "\u9875\u9762\u8FD0\u884C\u9519\u8BEF\uFF1A", runtimeError), /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-controls" }, /* @__PURE__ */ import_react.default.createElement("button", { onClick: () => setReload((x) => x + 1) }, "\u91CD\u65B0\u52A0\u8F7D"), view?.revision > 1 && /* @__PURE__ */ import_react.default.createElement("button", { onClick: () => setRevision(view.revision - 1) }, "\u67E5\u770B\u4E0A\u4E00\u7248"))), /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-frame", ref: mount }), !view && (!embedded || error) && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-fallback" }, receipt.summary || "\u6B63\u5728\u51C6\u5907\u7F51\u9875\u56DE\u7B54\u2026"), (!embedded || runtimeError || error) && summary, pending && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-confirm", "aria-label": "\u786E\u8BA4\u8FFD\u95EE" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-heading" }, "\u5C06\u4EE5\u4E0B\u5185\u5BB9\u53D1\u7ED9 AI"), /* @__PURE__ */ import_react.default.createElement("pre", { className: "wa-prompt" }, pending.text), /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-controls" }, /* @__PURE__ */ import_react.default.createElement("button", { className: "wa-primary", disabled: sending, onClick: send }, sending ? "\u6B63\u5728\u53D1\u9001\u2026" : "\u53D1\u9001\u8FFD\u95EE"), /* @__PURE__ */ import_react.default.createElement("button", { disabled: sending, onClick: () => {
+  return /* @__PURE__ */ import_react.default.createElement("section", { ref: section, className: `wa-view${embedded ? " wa-embedded" : ""}`, "aria-label": receipt.title || "\u7F51\u9875\u56DE\u7B54" }, /* @__PURE__ */ import_react.default.createElement("style", null, css), !embedded && /* @__PURE__ */ import_react.default.createElement("header", { className: "wa-head" }, /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-heading" }, view?.title || receipt.title || "\u7F51\u9875\u56DE\u7B54"), /* @__PURE__ */ import_react.default.createElement("span", { className: "wa-meta" }, "\u7F51\u9875\u56DE\u7B54", view ? ` \xB7 \u7248\u672C ${view.revision}` : "")), controls), readOnly && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-notice", role: "note" }, "\u6B64\u9875\u9762\u6765\u81EA\u53E6\u4E00\u4F1A\u8BDD\uFF0C\u4EC5\u4F9B\u67E5\u770B\uFF1B\u8BF7\u5728\u5F53\u524D\u4F1A\u8BDD\u751F\u6210\u65B0\u9875\u9762\u540E\u4FEE\u6539\u3002"), error && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-notice", role: "alert" }, /* @__PURE__ */ import_react.default.createElement("p", null, "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u9875\u9762\uFF1A", error), /* @__PURE__ */ import_react.default.createElement("button", { onClick: () => setReload((x) => x + 1) }, "\u91CD\u8BD5")), runtimeError && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-notice", role: "alert" }, /* @__PURE__ */ import_react.default.createElement("p", null, "\u9875\u9762\u8FD0\u884C\u9519\u8BEF\uFF1A", runtimeError), /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-controls" }, /* @__PURE__ */ import_react.default.createElement("button", { onClick: () => setReload((x) => x + 1) }, "\u91CD\u65B0\u52A0\u8F7D"), view?.revision > 1 && /* @__PURE__ */ import_react.default.createElement("button", { onClick: () => setRevision(view.revision - 1) }, "\u67E5\u770B\u4E0A\u4E00\u7248"))), /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-frame", ref: mount }), !view && (!embedded || error) && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-fallback" }, receipt.summary || "\u6B63\u5728\u51C6\u5907\u7F51\u9875\u56DE\u7B54\u2026"), (!embedded || runtimeError || error) && summary, pending && /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-confirm", "aria-label": "\u786E\u8BA4\u8FFD\u95EE" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-heading" }, "\u5C06\u4EE5\u4E0B\u5185\u5BB9\u53D1\u7ED9 AI"), /* @__PURE__ */ import_react.default.createElement("pre", { className: "wa-prompt" }, pending.text), /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-controls" }, /* @__PURE__ */ import_react.default.createElement("button", { className: "wa-primary", disabled: sending, onClick: send }, sending ? "\u6B63\u5728\u53D1\u9001\u2026" : "\u53D1\u9001\u8FFD\u95EE"), /* @__PURE__ */ import_react.default.createElement("button", { disabled: sending, onClick: () => {
     setPending(null);
     reportStatus("\u5DF2\u53D6\u6D88\u8FFD\u95EE");
   } }, "\u53D6\u6D88"))), (!embedded || statusEmphasis) && statusLine, embedded && /* @__PURE__ */ import_react.default.createElement("details", { className: "wa-options" }, /* @__PURE__ */ import_react.default.createElement("summary", null, "\u56FE\u8868\u9009\u9879"), /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-options-body" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "wa-heading" }, view?.title || receipt.title || "\u7F51\u9875\u56DE\u7B54"), /* @__PURE__ */ import_react.default.createElement("span", { className: "wa-meta" }, view ? `\u7248\u672C ${view.revision}` : "\u6B63\u5728\u51C6\u5907\u5185\u5BB9"), controls, !runtimeError && !error && summary, !statusEmphasis && statusLine)));
-}
-
-// src/inline-reference.js
-var UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-var OPEN = new RegExp(`^ {0,3}:::web-answer[ \\t]+(${UUID})[ \\t]*$`, "i");
-var CLOSE = /^ {0,3}:::[ \t]*$/;
-function parseInlineReferences(text, { streaming = false } = {}) {
-  if (typeof text !== "string" || text === "") return [];
-  const lines = text.match(/[^\n]*\n|[^\n]+$/g) || [];
-  const parts = [];
-  let buffer = "";
-  let fence = null;
-  const flush = () => {
-    if (buffer !== "") parts.push({ kind: "text", text: buffer });
-    buffer = "";
-  };
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i].replace(/\r?\n$/, "");
-    const code = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence !== null) {
-      buffer += lines[i];
-      if (code && code[1][0] === fence.char && code[1].length >= fence.length && code[2].trim() === "") fence = null;
-      continue;
-    }
-    if (code) {
-      fence = { char: code[1][0], length: code[1].length };
-      buffer += lines[i];
-      continue;
-    }
-    const open = OPEN.exec(line);
-    if (open && i + 1 < lines.length && CLOSE.test(lines[i + 1].replace(/\r?\n$/, ""))) {
-      flush();
-      parts.push({ kind: "answer", id: open[1].toLowerCase() });
-      i += 1;
-      continue;
-    }
-    const tail = lines.slice(i).join("");
-    if (streaming && /^ {0,3}:::web-answer(?:[ \t]+[0-9a-f-]{0,36})?[ \t]*(?:\r?\n {0,3}:{0,3}[ \t]*)?$/i.test(tail)) {
-      flush();
-      parts.push({ kind: "pending", text: tail });
-      break;
-    }
-    buffer += lines[i];
-  }
-  flush();
-  return parts;
-}
-function inlineAnswerIds(text) {
-  return [...new Set(parseInlineReferences(text).filter((part) => part.kind === "answer").map((part) => part.id))];
 }
 
 // src/reply-conversation.js
@@ -1556,6 +1737,7 @@ function inlineDecorator(ctx, promoted = false) {
         {
           key: `answer:${part.id}:${index}`,
           embedded: true,
+          scope: copyScope(sessionId, node.data.turn),
           sessionId: receipt.sessionId,
           readOnly: Boolean(sessionId && receipt.sessionId !== sessionId),
           receipt,
@@ -1566,33 +1748,74 @@ function inlineDecorator(ctx, promoted = false) {
     }));
   };
 }
-function registerInlineAssistant(ctx) {
+function decorateTurnTail(NativeTail) {
+  return function CopyableTurn(props) {
+    const { node, sessionId } = props;
+    const answer = props.useTurnData("web-answer");
+    const scope = copyScope(sessionId, node.data.turn);
+    const subscribe = (0, import_react3.useCallback)((fn) => subscribeCards(scope, fn), [scope]);
+    (0, import_react3.useSyncExternalStore)(subscribe, copyVersion, copyVersion);
+    const waitingButton = (0, import_react3.useRef)(null);
+    const [requested, setRequested] = (0, import_react3.useState)(false);
+    const loading = answer?.views?.some((view) => !findCopyCard(scope, view.id)?.text);
+    (0, import_react3.useEffect)(() => {
+      if (loading || !waitingButton.current) return;
+      const button = waitingButton.current;
+      waitingButton.current = null;
+      if (button.isConnected) button.click();
+    }, [loading]);
+    function waitForCards(event) {
+      const button = event.target.closest?.("button");
+      if (!loading || !button || button.getAttribute("aria-label") !== props.t("copy")) return;
+      event.stopPropagation();
+      waitingButton.current = button;
+      setRequested(true);
+    }
+    const closing = node.data.closing;
+    if (!closing) return /* @__PURE__ */ import_react3.default.createElement(NativeTail, { ...props });
+    const steps = (node.location?.turn?.steps || []).map((step) => step.data.get("assistant-step")).filter((step) => step?.finalNode && step.blocks.some((block) => block.kind === "text" && block.text.trim())).sort((a, b) => a.finalNode.seq - b.finalNode.seq);
+    if (!steps.length) steps.push(closing);
+    if (steps.length === 1 && !answer?.views?.length) return /* @__PURE__ */ import_react3.default.createElement(NativeTail, { ...props });
+    const copyText = wholeAnswerText(steps, answer, (view) => findCopyCard(scope, view.id)?.text);
+    const data = { ...node.data, closing: { ...closing, blocks: [{ kind: "text", text: copyText }] } };
+    const missing = (requested && answer?.views || []).filter((view) => {
+      const card = findCopyCard(scope, view.id);
+      return !card || card.preview;
+    });
+    return /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, /* @__PURE__ */ import_react3.default.createElement("div", { style: { display: "contents" }, onClickCapture: waitForCards }, /* @__PURE__ */ import_react3.default.createElement(NativeTail, { ...props, node: { ...node, data } })), loading && waitingButton.current && /* @__PURE__ */ import_react3.default.createElement("small", { role: "status" }, "\u6B63\u5728\u51C6\u5907\u5B8C\u6574\u56DE\u7B54\u2026"), missing.length > 0 && /* @__PURE__ */ import_react3.default.createElement("div", { "aria-hidden": "true", inert: "", style: { position: "absolute", left: -1e5, width: 640, height: 1, overflow: "hidden", pointerEvents: "none" } }, missing.map((view) => /* @__PURE__ */ import_react3.default.createElement(
+      AnswerView,
+      {
+        key: view.id,
+        scope,
+        copyPreview: true,
+        embedded: true,
+        readOnly: true,
+        receipt: view,
+        sessionId: view.sessionId,
+        api
+      }
+    ))));
+  };
+}
+function registerNativeRenderer(ctx, key, register) {
   return ctx.slots.inject("conversation.chat.node", () => {
     let activeBase;
     let stopBridge;
     let stopped = false;
     const reconcile = () => {
       if (stopped) return;
-      const candidates = ctx.slots.entries("conversation.chat.node").filter((entry) => entry.options.key === "assistant-step" && entry.registrant !== "dsh-better-answer-view");
+      const candidates = ctx.slots.entries("conversation.chat.node").filter((entry) => entry.options.key === key && entry.registrant !== "dsh-better-answer-view");
       const base = candidates.find((entry) => entry.registrant === "@deepseek-ai/dsh-client-ui-chat") || candidates.find((entry) => (entry.options.priority ?? 0) >= 0);
       if (base === activeBase) return;
       const previousBridge = stopBridge;
       stopBridge = void 0;
       activeBase = base;
-      setInlineReady(false);
       previousBridge?.();
       if (base) {
-        const bridges = [];
         try {
-          bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx)));
-          bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx, true), "web-answer-reply"));
-          stopBridge = () => {
-            for (const dispose of bridges.reverse()) dispose();
-          };
-          setInlineReady(true);
+          stopBridge = register(base);
         } catch (error) {
-          for (const dispose of bridges.reverse()) dispose();
-          console.warn("[dsh-better-answer-view] Inline renderer unavailable; keeping answer blocks at the end of the turn.", error);
+          console.warn("[dsh-better-answer-view] Cannot decorate " + key, error);
         }
       }
     };
@@ -1602,8 +1825,25 @@ function registerInlineAssistant(ctx) {
       stopped = true;
       unsubscribe();
       stopBridge?.();
-      setInlineReady(false);
     };
+  });
+}
+function registerInlineAssistant(ctx) {
+  return registerNativeRenderer(ctx, "assistant-step", (base) => {
+    const bridges = [];
+    const stop = () => {
+      setInlineReady(false);
+      for (const dispose of bridges.reverse()) dispose();
+    };
+    try {
+      bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx)));
+      bridges.push(registerNativeSlotBridge(ctx, base, inlineDecorator(ctx, true), "web-answer-reply"));
+      setInlineReady(true);
+      return stop;
+    } catch (error) {
+      stop();
+      throw error;
+    }
   });
 }
 function isReceipt(value) {
@@ -1635,6 +1875,8 @@ var inject = ["slots", "uiConversation", "sessions", "conversation"];
 function apply(ctx) {
   registerWebAnswerConversation(ctx);
   registerInlineAssistant(ctx);
+  registerNativeRenderer(ctx, "turn-tail", (base) => registerNativeSlotBridge(ctx, base, decorateTurnTail, "turn-tail"));
+  if (typeof document !== "undefined") ctx.effect(() => installSelectionCopy(document));
   ctx.slots.inject("conversation.chat.node", () => ctx.slots.register({
     name: "conversation.chat.node",
     key: "web-answer",
@@ -1654,7 +1896,7 @@ function apply(ctx) {
       }
     }, [allViews]);
     if (views.length === 0) return null;
-    return /* @__PURE__ */ import_react3.default.createElement("div", null, views.map((receipt) => /* @__PURE__ */ import_react3.default.createElement(AnswerView, { embedded: true, key: `${receipt.sessionId}:${receipt.id}`, sessionId: receipt.sessionId || sessionId, readOnly: Boolean(sessionId && receipt.sessionId && sessionId !== receipt.sessionId), receipt, api, sendMessage })));
+    return /* @__PURE__ */ import_react3.default.createElement("div", null, views.map((receipt) => /* @__PURE__ */ import_react3.default.createElement(AnswerView, { embedded: true, scope: copyScope(sessionId, Number(node.id)), key: `${receipt.sessionId}:${receipt.id}`, sessionId: receipt.sessionId || sessionId, readOnly: Boolean(sessionId && receipt.sessionId && sessionId !== receipt.sessionId), receipt, api, sendMessage })));
   }));
   for (const tool of ["render_answer", "update_answer"]) {
     ctx.slots.inject("tool.call.toolview", () => ctx.slots.register({ name: "tool.call.toolview", key: tool }, ToolReceipt));

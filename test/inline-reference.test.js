@@ -20,7 +20,7 @@ test('references in fenced code, quoted lines, and indented code remain text', (
 });
 
 test('partial streamed reference is neutral, final malformed text is preserved', () => {
-  for (const text of [':::web-answer', ':::web-answer 2412b11a-', `:::web-answer ${ID}\n:`]) {
+  for (const text of [':::web-answer', ':::WEB-ANSWER 2412b11a-', ':::web-answer 2412b11a-', `:::web-answer ${ID}\n:`]) {
     assert.deepEqual(parseInlineReferences(text, {streaming: true}), [{kind: 'pending', text}]);
     assert.deepEqual(parseInlineReferences(text), [{kind: 'text', text}]);
   }
