@@ -6,7 +6,7 @@ Make AI answers easier to read and interact with.
 
 DSH Better Answer View is an inline visualization and interaction plugin for DeepSeek Harness. It guides the model to present suitable content as charts, cards, and interactive blocks inside its answers. Blocks can appear between paragraphs; parameters are saved locally, compatible state survives content updates, and previous versions remain accessible.
 
-This working prototype was tested with **DeepSeek Harness Web 0.1.5-rc.3** and **Desktop 0.2.1-rc.3**. It does not restrict Harness release numbers; SDK peers accept the host-provided versions. Activation checks the required tool-registration and authenticated Fetch APIs and reports missing interfaces. Tested versions are evidence of specific checks; other releases still need validation.
+The current version requires **DeepSeek Harness `>=0.2.2-rc.5`**. Whole-answer copy and drag selection across cards were verified in **Desktop 0.2.2-rc.5**. Both preserve intervening prose and card text in order. SDK peers accept the host-provided versions. Activation checks the required tool-registration and authenticated Fetch APIs and reports missing interfaces.
 
 ## See it in action
 
