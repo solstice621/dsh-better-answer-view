@@ -268,3 +268,7 @@ Code overview: `host.js` registers tools and authenticated HTTP APIs; `conversat
 ### Component layout protection (0.3.5)
 
 Use `p.answer-note` for explanatory callouts, `.answer-inline-note` for inline annotations, and `.answer-cell-detail` for secondary table text. Full surfaces should use div/section/article and natural height. Layout repairs are reversible and preserve controls, disclosures, and positioned graphics. See [the component test design](test/COMPONENT_LAYOUT.md) for supported boundaries and stress coverage.
+
+## License
+
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

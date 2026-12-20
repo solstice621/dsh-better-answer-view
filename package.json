@@ -4,7 +4,7 @@
   "description": "DSH Better Answer View: inline charts, cards, and interactive answers for DeepSeek Harness, with durable state and revisions.",
   "type": "module",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.2-rc.5"
